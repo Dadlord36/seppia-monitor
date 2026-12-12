@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Seppia Monitor — native desktop widget (Tkinter, no browser).
 
-Reuses seppia_monitor's data sources (Seppia /health + log tail, persistent
-nvidia-smi stream, Windows counters) and draws the stats card on a
-borderless always-on-top window. Drag to move, right-click for menu.
+Reuses seppia_monitor's data sources (Seppia /health + /v1/stats live
+progress, persistent nvidia-smi stream, Windows counters) and draws the
+stats card on a borderless always-on-top window. Drag to move,
+right-click for menu.
 
 Usage:
   python widget_tk.py [--api http://127.0.0.1:8003] [--err-log PATH] [--out-log PATH]
@@ -19,13 +20,15 @@ import seppia_monitor as sm
 
 BG = "#111113"
 DIM = "#8a8a92"
+FAINT = "#5f5f68"
 TEXT = "#e8e8e8"
 TRACK = "#26262b"
 HOT = "#ff9f0a"
 CRIT = "#ff453a"
 RUN = "#ff453a"
 IDLE = "#30d158"
-W, H = 340, 520
+W, H = 340, 528
+CELL_SPLIT = 170
 
 
 def fmt_int(n):
@@ -44,12 +47,20 @@ def fmt_tok(n):
     return str(round(n))
 
 
+def fmt_speed(v, decimals):
+    if not v:
+        return "—"
+    if decimals == 0:
+        return fmt_int(v)
+    return f"{v:.1f}"
+
+
 class Widget:
     def __init__(self, root):
-        self.f10 = tkfont.Font(family="Segoe UI", size=10)
         self.f9 = tkfont.Font(family="Segoe UI", size=9)
+        self.f10 = tkfont.Font(family="Segoe UI", size=10)
         self.f12b = tkfont.Font(family="Segoe UI", size=12, weight="bold")
-        self.f42b = tkfont.Font(family="Segoe UI", size=42, weight="bold")
+        self.f30b = tkfont.Font(family="Segoe UI", size=30, weight="bold")
         self.root = root
         root.title("Seppia Monitor")
         root.configure(bg=BG)
@@ -86,12 +97,17 @@ class Widget:
         self.root.attributes("-topmost", self.topmost)
 
     # -- drawing helpers -------------------------------------------------
-    def _bar(self, x, y, w, pct, hot=85, crit=96):
-        self.cv.create_rectangle(x, y, x + w, y + 5, fill=TRACK, outline="")
-        color = CRIT if pct >= crit else HOT if pct >= hot else TEXT
+    def _rrect(self, x0, y0, x1, y1, r, fill="", outline=""):
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+               x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return self.cv.create_polygon(pts, fill=fill, outline=outline, smooth=True)
+
+    def _bar(self, x, y, w, pct, hot=85, crit=96, fill_color=None):
+        self._rrect(x, y, x + w, y + 5, 2, fill=TRACK)
+        color = fill_color or (CRIT if pct >= crit else HOT if pct >= hot else TEXT)
         fw = max(0.0, min(100.0, pct)) / 100.0 * w
-        if fw > 0:
-            self.cv.create_rectangle(x, y, x + fw, y + 5, fill=color, outline="")
+        if fw > 2:
+            self._rrect(x, y, x + fw, y + 5, 2, fill=color)
 
     def _fit(self, text, font, max_w):
         if font.measure(text) <= max_w:
@@ -108,99 +124,188 @@ class Widget:
         self.cv.create_text(W - 20, y, anchor="e", text=value, fill=TEXT, font=self.f10)
 
     def _kvrow(self, y, name, value):
-        self.cv.create_text(20, y, anchor="w", text=name, fill="#a8a8b0",
-                            font=("Segoe UI", 10))
-        self.cv.create_text(W - 20, y, anchor="e", text=value, fill=TEXT,
-                            font=("Segoe UI", 10))
+        self.cv.create_text(20, y, anchor="w", text=name, fill="#a8a8b0", font=self.f10)
+        self.cv.create_text(W - 20, y, anchor="e", text=value, fill=TEXT, font=self.f10)
+
+    def _speed_cell(self, x, label, value_txt, sub_txt, active, label_y, value_top, sub_y,
+                    dot_color="#3a3a40"):
+        label_color = TEXT if active else DIM
+        value_color = TEXT if active else FAINT
+        self.cv.create_oval(x, label_y - 3, x + 6, label_y + 3, fill=dot_color, outline="")
+        self.cv.create_text(x + 12, label_y, anchor="w", text=label,
+                            fill=label_color, font=self.f9)
+        self.cv.create_text(x, value_top, anchor="nw", text=value_txt,
+                            fill=value_color, font=self.f30b)
+        unit_y = value_top + self.f30b.metrics("linespace") - self.f9.metrics("linespace")
+        self.cv.create_text(x + self.f30b.measure(value_txt) + 6, unit_y, anchor="w",
+                            text="tok/s", fill=DIM if active else FAINT, font=self.f9)
+        sub = self._fit(sub_txt, self.f9, CELL_SPLIT - 32)
+        self.cv.create_text(x, sub_y, anchor="w", text=sub, fill=DIM, font=self.f9)
 
     def draw(self, s):
         cv = self.cv
         cv.delete("all")
         h, p, g, b = s["health"], s["perf"], s["gpu"], s["banner"]
+        live, last = s.get("live") or {}, s.get("last") or {}
         running = bool(h.get("running"))
         online = bool(h)
+        phase = live.get("phase", "idle")
         dot_color = RUN if running else IDLE if online else "#5a5a60"
         cv.create_oval(20, 16, 29, 25, fill=dot_color, outline="")
-        state = "generating" if running else "idle" if online else "offline"
-        cv.create_text(36, 20, anchor="w", text=state, fill=TEXT, font=("Segoe UI", 12, "bold"))
+        if phase == "prefill":
+            state = "prefilling"
+        elif running or phase == "decode":
+            state = "generating"
+        elif online:
+            state = "idle"
+        else:
+            state = "offline"
+        cv.create_text(36, 20, anchor="w", text=state, fill=TEXT, font=self.f12b)
         q = f"1 run · {h.get('waiting', '–')} wait" if online else "– run · – wait"
-        cv.create_text(W - 20, 20, anchor="e", text=q, fill=DIM, font=("Segoe UI", 10))
+        cv.create_text(W - 20, 20, anchor="e", text=q, fill=DIM, font=self.f10)
 
-        cv.create_text(20, 58, anchor="w", text="DECODE SPEED", fill=DIM, font=("Segoe UI", 9))
-        accept = p.get("accept", 0)
-        cv.create_text(W - 20, 58, anchor="e",
-                       text=f"accept {accept:.1f}×" if accept else "",
-                       fill=DIM, font=("Segoe UI", 10))
-        spd = p.get("decode_tok_s", 0)
-        speed_txt = f"{spd:.1f}" if spd else "—"
-        cv.create_text(20, 86, anchor="nw", text=speed_txt,
-                       fill=TEXT if spd else DIM, font=self.f42b)
-        cv.create_text(20 + self.f42b.measure(speed_txt) + 8, 108, anchor="w",
-                       text="tok/s", fill=DIM, font=("Segoe UI", 13))
+        # SPEED — prefill/decode are mutually exclusive phases, shown as
+        # adjacent cells; the active phase is bright, the other dim.
+        ls9 = self.f9.metrics("linespace")
+        ls30 = self.f30b.metrics("linespace")
+        speed_y = 48
+        label_y = speed_y + int(ls9 * 1.7)
+        value_top = label_y + ls9 // 2 + 4
+        sub_y = value_top + ls30 + ls9 // 2 + 3
+        bar_y = sub_y + ls9 // 2 + 5
+        subline_y = bar_y + 24
+        cv.create_text(20, speed_y, anchor="w", text="SPEED", fill=DIM, font=self.f9)
+        is_live = phase in ("prefill", "decode")
+        accept = live.get("accept") or p.get("accept", 0)
+        right_txt = "live" if is_live else "last turn"
+        cv.create_text(W - 20, speed_y, anchor="e", text=right_txt,
+                       fill=TEXT if is_live else DIM, font=self.f9)
+        self._rrect(12, label_y - ls9, W - 12, bar_y + 10, 10,
+                    fill="#17171a", outline="#26262b")
+        cv.create_line(CELL_SPLIT, label_y - ls9 // 2, CELL_SPLIT, sub_y + ls9 // 2,
+                       fill="#222228")
 
-        el = s.get("run_elapsed_s")
-        gen = p.get("generated")
-        ttft = p.get("ttft_s")
-        sub = (f"tokens {fmt_int(gen) if gen is not None else '–'} · "
-               f"ttft {ttft:.2f}s · elapsed {el:.1f}s" if ttft is not None and el else
-               f"tokens {fmt_int(gen) if gen is not None else '–'} · ttft – · elapsed –")
-        cv.create_text(20, 140, anchor="w", text=self._fit(sub, self.f9, W - 40),
+        prefill_rate = live.get("prefill_tok_s") or last.get("prefill_tok_s") \
+            or p.get("prefill_tok_s", 0)
+        decode_rate = live.get("decode_tok_s") or last.get("decode_tok_s") \
+            or p.get("decode_tok_s", 0)
+        prefill_done = live.get("prefill_done", 0)
+        prefill_total = live.get("prefill_total", 0)
+        reused = live.get("reused_tokens") or last.get("reused_tokens") \
+            or p.get("reused", 0)
+        generated = live.get("generated", 0) or last.get("generated_tokens", 0) \
+            or p.get("generated", 0)
+
+        prefill_sub = (f"{fmt_int(prefill_done)} / {fmt_int(prefill_total)} tok"
+                       if prefill_total else
+                       f"reused {fmt_tok(reused)}" if reused else "–")
+        decode_sub = f"{fmt_int(generated)} tok"
+        if accept:
+            decode_sub += f" · accept {accept:.1f}×"
+        self._speed_cell(20, "PREFILL", fmt_speed(prefill_rate, 0), prefill_sub,
+                         phase == "prefill", label_y, value_top, sub_y,
+                         dot_color=HOT if phase == "prefill" else "#3a3a40")
+        self._speed_cell(CELL_SPLIT + 12, "DECODE", fmt_speed(decode_rate, 1),
+                         decode_sub, phase == "decode", label_y, value_top, sub_y,
+                         dot_color=RUN if phase == "decode" else "#3a3a40")
+        if prefill_total:
+            pct = 100.0 * prefill_done / prefill_total
+            self._bar(20, bar_y, CELL_SPLIT - 32, pct,
+                      fill_color=TEXT if phase == "prefill" else FAINT)
+
+        ttft = live.get("ttft_s") or last.get("ttft_s") or p.get("ttft_s")
+        elapsed = live.get("elapsed_s") if is_live else s.get("run_elapsed_s")
+        if phase == "prefill":
+            sub = f"prefilling {fmt_int(prefill_done)} tok · elapsed {elapsed:.1f}s"
+        elif phase == "decode":
+            sub = (f"tokens {fmt_int(generated)} · ttft {ttft:.2f}s · "
+                   f"elapsed {elapsed:.1f}s") if ttft is not None and elapsed \
+                else f"tokens {fmt_int(generated)} · elapsed –"
+        else:
+            sub = (f"tokens {fmt_int(generated) if generated else '–'} · "
+                   f"ttft {ttft:.2f}s · elapsed {elapsed:.1f}s") \
+                if ttft is not None and elapsed else \
+                f"tokens {fmt_int(generated) if generated else '–'} · ttft – · elapsed –"
+        cv.create_text(20, subline_y, anchor="w", text=self._fit(sub, self.f9, W - 40),
                        fill=DIM, font=self.f9)
 
+        gpu_y = subline_y + 32
+        sys_y = gpu_y + 100
+        kv_y = sys_y + 66
+        eng_y0 = kv_y + 30
+        foot_y = eng_y0 + 42
+        for sep_y in (gpu_y - 16, sys_y - 16, kv_y - 16):
+            cv.create_line(20, sep_y, W - 20, sep_y, fill="#1c1c20")
         # GPU
         gname = f"{g.get('name','–')} {round(g.get('mem_total_mb',0)/1024)}GB" if g else "–"
-        cv.create_text(20, 172, anchor="w", text="GPU", fill=DIM, font=("Segoe UI", 10))
-        cv.create_text(W - 20, 172, anchor="e",
+        cv.create_text(20, gpu_y, anchor="w", text="GPU", fill=DIM, font=self.f10)
+        cv.create_text(W - 20, gpu_y, anchor="e",
                        text=self._fit(gname, self.f10, W - 100),
                        fill="#c9c9cf", font=self.f10)
         if g:
-            self._row(192, "util", g["util"], f"{round(g['util'])}%")
+            self._row(gpu_y + 20, "util", g["util"], f"{round(g['util'])}%")
             vp = 100 * g["mem_used_mb"] / max(g["mem_total_mb"], 1)
-            self._row(210, "vram", vp, f"{g['mem_used_mb']/1024:.1f}/{round(g['mem_total_mb']/1024)} GB")
+            self._row(gpu_y + 38, "vram", vp, f"{g['mem_used_mb']/1024:.1f}/{round(g['mem_total_mb']/1024)} GB")
             pp = 100 * g["power_w"] / g["power_limit_w"] if g["power_limit_w"] else 0
-            self._row(228, "power", pp, f"{round(g['power_w'])}/{round(g['power_limit_w'])} W", 80, 95)
-            self._row(246, "temp", 100 * g["temp_c"] / 95, f"{round(g['temp_c'])}°C", 80, 92)
+            self._row(gpu_y + 56, "power", pp, f"{round(g['power_w'])}/{round(g['power_limit_w'])} W", 80, 95)
+            self._row(gpu_y + 74, "temp", 100 * g["temp_c"] / 95, f"{round(g['temp_c'])}°C", 80, 92)
         # SYSTEM
         sysd = s.get("sys") or {}
-        cv.create_text(20, 278, anchor="w", text="SYSTEM", fill=DIM, font=("Segoe UI", 10))
-        cv.create_text(W - 20, 278, anchor="e",
+        cv.create_text(20, sys_y, anchor="w", text="SYSTEM", fill=DIM, font=self.f10)
+        cv.create_text(W - 20, sys_y, anchor="e",
                        text=self._fit(sysd.get("cpu_name", "–"), self.f10, W - 110),
                        fill="#c9c9cf", font=self.f10)
         if sysd:
-            self._row(298, "cpu", sysd["cpu_pct"], f"{round(sysd['cpu_pct'])}%")
+            self._row(sys_y + 20, "cpu", sysd["cpu_pct"], f"{round(sysd['cpu_pct'])}%")
             rp = 100 * sysd["ram_used_gb"] / sysd["ram_total_gb"] if sysd["ram_total_gb"] else 0
-            self._row(316, "ram", rp, f"{sysd['ram_used_gb']:.1f}/{round(sysd['ram_total_gb'])} GB")
+            self._row(sys_y + 38, "ram", rp, f"{sysd['ram_used_gb']:.1f}/{round(sysd['ram_total_gb'])} GB")
         # KV
-        cv.create_text(20, 348, anchor="w", text="KV", fill=DIM, font=("Segoe UI", 10))
-        if s.get("max_ctx") and p.get("ctx_used") is not None:
-            cv.create_text(W - 20, 348, anchor="e",
-                           text=f"{fmt_tok(p['ctx_used'])} / {fmt_tok(s['max_ctx'])}",
-                           fill="#c9c9cf", font=("Segoe UI", 10))
-            self._bar(20, 362, W - 40, 100 * p["ctx_used"] / s["max_ctx"], 85, 97)
+        cv.create_text(20, kv_y, anchor="w", text="KV", fill=DIM, font=self.f10)
+        ctx_used = live.get("ctx_used") if is_live else None
+        if not ctx_used:
+            ctx_used = s.get("kv_used") or p.get("ctx_used", 0)
+        if s.get("max_ctx") and ctx_used:
+            cv.create_text(W - 20, kv_y, anchor="e",
+                           text=f"{fmt_tok(ctx_used)} / {fmt_tok(s['max_ctx'])}",
+                           fill="#c9c9cf", font=self.f10)
+            self._bar(20, kv_y + 14, W - 40, 100 * ctx_used / s["max_ctx"], 85, 97)
         # engine box
         eng = " ".join(x for x in [f"dense={b['dense']}" if b.get("dense") else "",
-                                   f"expert={b['expert']}" if b.get("expert") else ""] if x) \
+                                   f"expert={b.get('expert', '')}" if b.get("expert") else ""] if x) \
             or s.get("model_id") or "—"
-        cv.create_rectangle(20, 382, W - 20, 408, outline="#3a3a40", fill="")
-        cv.create_text(28, 395, anchor="w", text="engine", fill=DIM, font=("Segoe UI", 10))
-        cv.create_text(W - 28, 395, anchor="e", text=self._fit(eng, self.f10, W - 130),
+        self._rrect(20, eng_y0, W - 20, eng_y0 + 26, 8, outline="#3a3a40")
+        cv.create_text(28, eng_y0 + 13, anchor="w", text="engine", fill=DIM, font=self.f10)
+        cv.create_text(W - 28, eng_y0 + 13, anchor="e", text=self._fit(eng, self.f10, W - 130),
                        fill=TEXT, font=self.f10)
         # foot rows
-        self._kvrow(424, "kv fmt", p.get("kv_fmt") or "–")
-        self._kvrow(442, "prefill", f"{round(p['prefill_tok_s'])} tok/s" if p.get("prefill_tok_s") else "–")
-        spec = f"spec · {p['accept']:.2f}/rnd" if p.get("accept") else "none" if p else "–"
-        self._kvrow(460, "spec", spec)
+        kv_fmt = b.get("kv_fmt") or p.get("kv_fmt") or "–"
+        self._kvrow(foot_y, "kv fmt", kv_fmt)
+        spec = f"spec · {accept:.2f}/rnd" if accept else \
+            ("none" if (live or last or p) else "–")
+        self._kvrow(foot_y + 18, "spec", spec)
+        reuse_mode = live.get("reuse") or p.get("reuse") or last.get("reuse", "")
         reuse = "–"
-        if p.get("reuse"):
-            reuse = "none" if p["reuse"] == "none" else f"{p['reuse']} ({fmt_tok(p.get('reused', 0))})"
-        self._kvrow(478, "reuse", reuse)
-        self._kvrow(496, "vision", b.get("vision") or "–")
+        if reuse_mode:
+            reuse = "none" if reuse_mode == "none" \
+                else f"{reuse_mode} ({fmt_tok(reused)})"
+        self._kvrow(foot_y + 36, "reuse", reuse)
+        self._kvrow(foot_y + 54, "vision", b.get("vision") or "–")
 
     def tick(self):
         snap = sm.S.snapshot()
-        snap["sys"] = sm.system_stats()
-        sig = (snap["token"], int(snap.get("run_elapsed_s") or 0),
-               round(snap["sys"]["cpu_pct"]), round(snap["sys"]["ram_used_gb"] * 10))
+        now = time.monotonic()
+        if now - getattr(self, "_sys_at", 0.0) > 1.0 or not hasattr(self, "_sys"):
+            self._sys = sm.system_stats()
+            self._sys_at = now
+        snap["sys"] = self._sys
+        live = snap.get("live") or {}
+        sig = (live.get("phase"), int(live.get("prefill_tok_s", 0)),
+               int(live.get("decode_tok_s", 0)), live.get("generated", 0),
+               live.get("prefill_done", 0), int(live.get("elapsed_s", 0) or 0),
+               int(snap.get("run_elapsed_s") or 0),
+               round(snap["gpu"].get("util", 0)), round(snap["gpu"].get("mem_used_mb", 0)),
+               round(snap["sys"]["cpu_pct"]), round(snap["sys"]["ram_used_gb"] * 10),
+               snap["health"].get("running"), snap["health"].get("waiting"))
         if sig != getattr(self, "_last_sig", None):
             self._last_sig = sig
             try:
@@ -228,7 +333,6 @@ def main():
 
     root = tk.Tk()
     Widget(root)
-    # place near top-right of the primary screen
     sw = root.winfo_screenwidth()
     root.geometry(f"+{sw - W - 24}+24")
     root.mainloop()

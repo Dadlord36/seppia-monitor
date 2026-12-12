@@ -1,4 +1,9 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-start "" pythonw widget_tk.py %*
+pythonw -X jit -c "pass" >nul 2>&1
+if not errorlevel 1 (
+  start "" pythonw -X jit widget_tk.py %*
+) else (
+  start "" pythonw widget_tk.py %*
+)

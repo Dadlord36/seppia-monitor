@@ -2,7 +2,7 @@
 """Seppia Monitor — real-time engine/model stats widget.
 
 Stdlib-only. Backends:
-  * Seppia HTTP  /health + /v1/models (state, queue, ctx capacity)
+  * Seppia HTTP  /health + /v1/models + /v1/stats (state, queue, live progress)
   * Seppia stderr log tail ([seppia:perf] lines: accept, prefill/decode, reuse, kv fmt)
   * Seppia stdout banner log (dense/expert formats, drafter, vision)
   * nvidia-smi persistent query (-l 1): util, VRAM, power, temp
@@ -41,6 +41,12 @@ class Shared:
         self.max_ctx = 0
         self.perf = {}
         self.banner = {}
+        self.live = {}
+        self.last = {}
+        self.kv_used = 0
+        self.samples = []
+        self.live_sig = None
+        self.progress_seen_at = 0.0
         self.run_since = None
         self.gen_token = 0
 
@@ -59,10 +65,90 @@ class Shared:
                 "max_ctx": self.max_ctx,
                 "perf": dict(self.perf),
                 "banner": dict(self.banner),
+                "live": dict(self.live),
+                "last": dict(self.last),
+                "kv_used": self.kv_used,
                 "run_elapsed_s": (time.time() - self.run_since
                                   if self.run_since else None),
                 "token": self.gen_token,
             }
+
+    def record_progress(self, pg, lr):
+        now = time.monotonic()
+        phase = pg.get("phase", "idle") if pg else "idle"
+        with self.lock:
+            perf = dict(self.perf)
+            if lr:
+                self.last = lr
+            if phase == "idle":
+                self.samples = []
+            else:
+                sample = {"t": now, "phase": phase,
+                          "prefill_done": int(pg.get("prefill_done_tokens", 0)),
+                          "generated": int(pg.get("generated_tokens", 0))}
+                if self.samples and self.samples[-1]["phase"] == phase:
+                    key = "prefill_done" if phase == "prefill" else "generated"
+                    if sample[key] < self.samples[-1][key]:
+                        self.samples = []
+                self.samples.append(sample)
+                self.samples = [x for x in self.samples if now - x["t"] < 10.0]
+            samples = list(self.samples)
+
+        def win_rate(counter, phase_name, current):
+            best = None
+            for smp in samples:
+                if smp["phase"] != phase_name or smp[counter] > current:
+                    continue
+                dt = now - smp["t"]
+                if dt < 0.8:
+                    continue
+                if best is None or smp["t"] < best["t"]:
+                    best = smp
+            if best is None:
+                return 0.0
+            dt = now - best["t"]
+            return (current - best[counter]) / dt if dt > 0 else 0.0
+
+        prefill_rate = 0.0
+        decode_rate = 0.0
+        if phase == "prefill":
+            prefill_rate = win_rate("prefill_done", "prefill",
+                                    int(pg.get("prefill_done_tokens", 0))) \
+                or pg.get("prefill_tok_s", 0.0)
+            decode_rate = (lr or {}).get("decode_tok_s") or perf.get("decode_tok_s", 0.0)
+        elif phase == "decode":
+            prefill_rate = pg.get("prefill_tok_s", 0.0) \
+                or (lr or {}).get("prefill_tok_s") or perf.get("prefill_tok_s", 0.0)
+            decode_rate = win_rate("generated", "decode",
+                                   int(pg.get("generated_tokens", 0))) \
+                or pg.get("decode_tok_s", 0.0)
+        else:
+            prefill_rate = (lr or {}).get("prefill_tok_s") or perf.get("prefill_tok_s", 0.0)
+            decode_rate = (lr or {}).get("decode_tok_s") or perf.get("decode_tok_s", 0.0)
+        accept = (lr or {}).get("spec_tokens_per_round") or perf.get("accept", 0.0)
+        live = {
+            "phase": phase,
+            "prompt_tokens": int(pg.get("prompt_tokens", 0)) if pg else 0,
+            "reused_tokens": int(pg.get("reused_tokens", 0)) if pg else 0,
+            "prefill_done": int(pg.get("prefill_done_tokens", 0)) if pg else 0,
+            "prefill_total": int(pg.get("prefill_total_tokens", 0)) if pg else 0,
+            "generated": int(pg.get("generated_tokens", 0)) if pg else 0,
+            "ctx_used": int(pg.get("ctx_used_tokens", 0)) if pg else 0,
+            "elapsed_s": pg.get("elapsed_s", 0.0) if pg else 0.0,
+            "ttft_s": pg.get("ttft_s", 0.0) if pg else 0.0,
+            "prefill_tok_s": prefill_rate,
+            "decode_tok_s": decode_rate,
+            "accept": accept,
+            "reuse": (lr or {}).get("reuse") or perf.get("reuse", ""),
+        }
+        sig = (live["phase"], int(live["prefill_tok_s"]), int(live["decode_tok_s"]),
+               live["generated"], live["prefill_done"], round(live["elapsed_s"], 1),
+               live["ttft_s"])
+        with self.lock:
+            if sig == self.live_sig:
+                return
+            self.live_sig = sig
+        self.set(live=live)
 
 S = Shared()
 
@@ -108,7 +194,12 @@ class _MEMSTAT(ctypes.Structure):
 _k32 = ctypes.windll.kernel32
 _cpu_last = {"idle": 0, "kern": 0, "user": 0, "t": 0.0}
 
+_cpu_name_cache = None
+
 def _short_cpu_name():
+    global _cpu_name_cache
+    if _cpu_name_cache is not None:
+        return _cpu_name_cache
     name = ""
     try:
         import winreg
@@ -127,7 +218,8 @@ def _short_cpu_name():
     # env fallback "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD" -> keep first chunk
     if "Family" in name:
         name = "CPU"
-    return name.strip() or "CPU"
+    _cpu_name_cache = name.strip() or "CPU"
+    return _cpu_name_cache
 
 def system_stats():
     out = {"cpu_name": _short_cpu_name(), "cpu_pct": 0.0,
@@ -160,28 +252,56 @@ def http_get(url, timeout=2.0):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
+def _poll_stats(api):
+    try:
+        st = http_get(api + "/v1/stats")
+    except Exception:
+        return
+    if "progress" in st:
+        with S.lock:
+            S.progress_seen_at = time.monotonic()
+    lr = st.get("last_request") or {}
+    pg = st.get("progress") or {}
+    kv = st.get("kv") or {}
+    with S.lock:
+        if kv.get("used_tokens") is not None:
+            S.kv_used = int(kv["used_tokens"])
+        if kv.get("max_tokens"):
+            S.max_ctx = int(kv["max_tokens"])
+        if "has_vision" in st:
+            S.banner["vision"] = "enabled" if st["has_vision"] else "disabled"
+        if kv.get("format"):
+            S.banner["kv_fmt"] = kv["format"]
+    S.record_progress(pg if pg else None, lr if lr else None)
+
 def engine_thread(api):
-    global_placeholder = None
+    tick = 0
     while True:
+        tick += 1
+        running = False
         try:
             h = http_get(api + "/health")
             was = S.health.get("running", False)
-            S.set(health=h)
+            running = bool(h.get("running"))
+            if h != S.health:
+                S.set(health=h)
             with S.lock:
-                if h.get("running") and not was:
+                if running and not was:
                     S.run_since = time.time()
-                elif not h.get("running"):
+                elif not running:
                     S.run_since = None
             if not S.model_id:
                 m = http_get(api + "/v1/models")
                 first = (m.get("data") or [{}])[0]
                 S.set(model_id=first.get("id", ""), max_ctx=int(first.get("max_model_len", 0)))
+            if running or was or tick % 4 == 0:
+                _poll_stats(api)
         except Exception:
             with S.lock:
                 if S.health:
                     S.health = {}
                     S.run_since = None
-        time.sleep(0.5)
+        time.sleep(0.25 if running else 0.5)
 
 # ---------------------------------------------------------------- log tailing
 
@@ -259,7 +379,7 @@ def tail_thread(err_log, out_log):
                         _ingest_banner_line(line)
         except Exception:
             pass
-        time.sleep(0.3)
+        time.sleep(0.5)
 
 # ---------------------------------------------------------------- console attach (fallback perf source)
 
@@ -313,6 +433,11 @@ def console_thread():
     seen = set()
     while True:
         try:
+            with S.lock:
+                stats_fresh = time.monotonic() - S.progress_seen_at < 15.0
+            if stats_fresh:
+                time.sleep(2)
+                continue
             pid = _find_seppia_pid()
             if pid is None:
                 time.sleep(2)
@@ -381,12 +506,26 @@ PAGE = r"""<!doctype html>
                  font-variant-numeric: tabular-nums; }
   .lbl { margin-top:18px; font-size:11px; letter-spacing:.14em; color:#8a8a92; display:flex; }
   .lbl .right { margin-left:auto; letter-spacing:.02em; font-size:12px; }
-  .big { font-size:54px; font-weight:800; line-height:1.02; letter-spacing:-.01em;
-         font-variant-numeric: tabular-nums; margin-top:2px; }
-  .big small { font-size:17px; font-weight:500; color:#8a8a92; letter-spacing:0; }
+  .speeds { display:flex; margin-top:6px; background:#17171a; border:1px solid #26262b;
+            border-radius:10px; padding:10px 12px; }
+  .cell { flex:1; min-width:0; }
+  .cell + .cell { border-left:1px solid #222228; padding-left:12px; }
+  .clab { font-size:11px; letter-spacing:.14em; color:#8a8a92; display:flex; align-items:center; gap:6px; }
+  .clab::before { content:""; width:6px; height:6px; border-radius:50%; background:#3a3a40; flex:none; }
+  #cell-prefill.active .clab::before { background:#ff9f0a; }
+  #cell-decode.active .clab::before { background:#ff453a; }
+  .cell.active .clab { color:#e8e8e8; }
+  .cval { font-size:30px; font-weight:800; line-height:1.15; margin-top:2px;
+          font-variant-numeric: tabular-nums; color:#5f5f68; white-space:nowrap; }
+  .cell.active .cval { color:#e8e8e8; }
+  .cval small { font-size:11px; font-weight:500; color:#8a8a92; }
+  .csub { font-size:11.5px; color:#8a8a92; margin-top:2px; white-space:nowrap;
+          overflow:hidden; text-overflow:ellipsis; }
+  .bar.mini { height:4px; margin-top:6px; }
   .sub { margin-top:14px; font-size:12.5px; color:#8a8a92; font-variant-numeric: tabular-nums; }
   .sub b { color:#e8e8e8; font-weight:600; }
-  .sec { margin-top:16px; font-size:12px; letter-spacing:.1em; color:#8a8a92; display:flex; }
+  .sec { margin-top:16px; font-size:12px; letter-spacing:.1em; color:#8a8a92; display:flex;
+         border-top:1px solid #1c1c20; padding-top:12px; }
   .sec .right { margin-left:auto; letter-spacing:.02em; color:#c9c9cf; font-size:12.5px;
                 font-variant-numeric: tabular-nums; }
   .row { display:flex; align-items:center; gap:10px; margin-top:7px; font-size:12.5px;
@@ -411,8 +550,20 @@ PAGE = r"""<!doctype html>
   <div class="head"><span class="dot" id="dot"></span><span id="state">offline</span>
     <span class="right" id="queue">– run · – wait</span></div>
 
-  <div class="lbl">DECODE SPEED <span class="right" id="accept"></span></div>
-  <div class="big"><span id="speed">—</span> <small>tok/s</small></div>
+  <div class="lbl">SPEED <span class="right" id="live-tag"></span></div>
+  <div class="speeds">
+    <div class="cell" id="cell-prefill">
+      <div class="clab">PREFILL</div>
+      <div class="cval"><span id="v-prefill-speed">—</span> <small>tok/s</small></div>
+      <div class="csub" id="v-prefill-sub">–</div>
+      <div class="bar mini" id="bar-prefill"><i></i></div>
+    </div>
+    <div class="cell" id="cell-decode">
+      <div class="clab">DECODE</div>
+      <div class="cval"><span id="v-decode-speed">—</span> <small>tok/s</small></div>
+      <div class="csub" id="v-decode-sub">–</div>
+    </div>
+  </div>
   <div class="sub" id="subline">tokens <b>–</b> · ttft <b>–</b> elapsed <b>–</b></div>
 
   <div class="sec">GPU <span class="right" id="gpu-name">–</span></div>
@@ -431,7 +582,6 @@ PAGE = r"""<!doctype html>
   <div class="engine"><span class="tag">engine</span><span class="val" id="v-engine">—</span></div>
   <div class="foot">
     <div class="row"><span class="name">kv fmt</span><span class="val" id="v-kvfmt">–</span></div>
-    <div class="row"><span class="name">prefill</span><span class="val" id="v-prefill">–</span></div>
     <div class="row"><span class="name">spec</span><span class="val" id="v-spec">–</span></div>
     <div class="row"><span class="name">reuse</span><span class="val" id="v-reuse">–</span></div>
     <div class="row"><span class="name">vision</span><span class="val" id="v-vision">–</span></div>
@@ -454,17 +604,35 @@ function bar(id, pct, hotAt, critAt) {
 }
 function render(s) {
   const h = s.health || {}, p = s.perf || {}, g = s.gpu || {}, b = s.banner || {};
+  const live = s.live || {}, last = s.last || {};
+  const phase = live.phase || "idle", isLive = phase === "prefill" || phase === "decode";
   const running = !!h.running, online = Object.keys(h).length > 0;
   $("dot").className = "dot" + (running ? " run" : online ? " idle" : "");
-  $("state").textContent = running ? "generating" : online ? "idle" : "offline";
+  $("state").textContent = phase === "prefill" ? "prefilling"
+    : (running || phase === "decode") ? "generating" : online ? "idle" : "offline";
   $("queue").textContent = (h.waiting !== undefined) ? `1 run · ${h.waiting} wait` : "– run · – wait";
-  const spd = p.decode_tok_s || 0;
-  $("speed").textContent = spd ? spd.toFixed(1) : "—";
-  $("accept").textContent = p.accept !== undefined && p.accept > 0 ? `accept ${p.accept.toFixed(1)}×` : "";
-  const el = s.run_elapsed_s;
-  $("subline").innerHTML =
-    `tokens <b>${p.generated !== undefined ? fmtInt(p.generated) : "–"}</b> · ` +
-    `ttft <b>${p.ttft_s !== undefined ? p.ttft_s.toFixed(2) + "s" : "–"}</b> elapsed <b>${el ? el.toFixed(1) + "s" : "–"}</b>`;
+  $("live-tag").textContent = isLive ? "live" : "last turn";
+  $("cell-prefill").classList.toggle("active", phase === "prefill");
+  $("cell-decode").classList.toggle("active", phase === "decode");
+  const preRate = live.prefill_tok_s || last.prefill_tok_s || p.prefill_tok_s || 0;
+  const decRate = live.decode_tok_s || last.decode_tok_s || p.decode_tok_s || 0;
+  const generated = live.generated || last.generated_tokens || p.generated || 0;
+  const reused = live.reused_tokens || last.reused_tokens || p.reused || 0;
+  const accept = live.accept || p.accept || 0;
+  $("v-prefill-speed").textContent = preRate ? fmtInt(preRate) : "—";
+  $("v-decode-speed").textContent = decRate ? decRate.toFixed(1) : "—";
+  $("v-prefill-sub").textContent = live.prefill_total
+    ? `${fmtInt(live.prefill_done)} / ${fmtInt(live.prefill_total)} tok`
+    : reused ? `reused ${fmtTok(reused)}` : "–";
+  $("v-decode-sub").textContent = `${fmtInt(generated)} tok` + (accept ? ` · accept ${accept.toFixed(1)}×` : "");
+  if (live.prefill_total) bar("bar-prefill", 100 * live.prefill_done / live.prefill_total, 101, 102);
+  const ttft = live.ttft_s || last.ttft_s || p.ttft_s;
+  const el = isLive ? live.elapsed_s : s.run_elapsed_s;
+  const tokPart = phase === "prefill"
+    ? `prefilling <b>${fmtInt(live.prefill_done)}</b>`
+    : `tokens <b>${generated ? fmtInt(generated) : "–"}</b>`;
+  $("subline").innerHTML = tokPart +
+    ` · ttft <b>${ttft ? ttft.toFixed(2) + "s" : "–"}</b> elapsed <b>${el ? el.toFixed(1) + "s" : "–"}</b>`;
   if (g.name) {
     $("gpu-name").textContent = `${g.name} ${Math.round(g.mem_total_mb/1024)}GB`;
     bar("bar-util", g.util, 85, 98); $("v-util").textContent = Math.round(g.util) + "%";
@@ -484,20 +652,21 @@ function render(s) {
     bar("bar-ram", rp, 80, 95);
     $("v-ram").textContent = `${s.sys.ram_used_gb.toFixed(1)}/${Math.round(s.sys.ram_total_gb)} GB`;
   }
-  if (s.max_ctx && p.ctx_used !== undefined) {
-    bar("bar-kv", 100 * p.ctx_used / s.max_ctx, 85, 97);
-    $("v-kv").textContent = `${fmtTok(p.ctx_used)} / ${fmtTok(s.max_ctx)}`;
+  const ctxUsed = (isLive ? live.ctx_used : 0) || s.kv_used || p.ctx_used || 0;
+  if (s.max_ctx && ctxUsed) {
+    bar("bar-kv", 100 * ctxUsed / s.max_ctx, 85, 97);
+    $("v-kv").textContent = `${fmtTok(ctxUsed)} / ${fmtTok(s.max_ctx)}`;
   }
   const eng = [];
   if (b.dense) eng.push("dense=" + b.dense);
   if (b.expert) eng.push("expert=" + b.expert);
   $("v-engine").textContent = eng.join(" ") || (s.model_id || "—");
-  $("v-kvfmt").textContent = p.kv_fmt || "–";
-  $("v-prefill").textContent = p.prefill_tok_s ? Math.round(p.prefill_tok_s) + " tok/s" : "–";
-  $("v-spec").textContent = p.accept !== undefined
-    ? (p.accept > 0 ? `spec · ${p.accept.toFixed(2)}/rnd` : "none") : "–";
-  $("v-reuse").textContent = p.reuse ? (p.reuse === "none" ? "none"
-    : `${p.reuse} (${fmtTok(p.reused || 0)})`) : "–";
+  $("v-kvfmt").textContent = b.kv_fmt || p.kv_fmt || "–";
+  $("v-spec").textContent = accept ? `spec · ${accept.toFixed(2)}/rnd`
+    : (live.phase || last.prompt_tokens || p.kv_fmt) ? "none" : "–";
+  const reuseMode = live.reuse || last.reuse || p.reuse || "";
+  $("v-reuse").textContent = reuseMode ? (reuseMode === "none" ? "none"
+    : `${reuseMode} (${fmtTok(reused)})`) : "–";
   $("v-vision").textContent = b.vision || "–";
 }
 const es = new EventSource("/events");
