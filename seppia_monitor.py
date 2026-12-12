@@ -108,8 +108,29 @@ class _MEMSTAT(ctypes.Structure):
 _k32 = ctypes.windll.kernel32
 _cpu_last = {"idle": 0, "kern": 0, "user": 0, "t": 0.0}
 
+def _short_cpu_name():
+    name = ""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            name = winreg.QueryValueEx(k, "ProcessorNameString")[0] or ""
+    except Exception:
+        name = os.environ.get("PROCESSOR_IDENTIFIER", "CPU")
+    # "AMD Ryzen 9 5900X 12-Core Processor" -> "Ryzen 9 5900X";
+    # "Intel(R) Core(TM) i7-13700K" -> "Core i7-13700K"
+    for junk in ("(R)", "(TM)", "AMD ", "Intel "):
+        name = name.replace(junk, "")
+    for junk in (" Processor", " 12-Core", " with Radeon Graphics"):
+        if junk in name:
+            name = name.split(junk)[0]
+    # env fallback "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD" -> keep first chunk
+    if "Family" in name:
+        name = "CPU"
+    return name.strip() or "CPU"
+
 def system_stats():
-    out = {"cpu_name": os.environ.get("PROCESSOR_IDENTIFIER", "CPU"), "cpu_pct": 0.0,
+    out = {"cpu_name": _short_cpu_name(), "cpu_pct": 0.0,
            "ram_used_gb": 0.0, "ram_total_gb": 0.0}
     try:
         idle = ctypes.c_ulonglong(); kern = ctypes.c_ulonglong(); user = ctypes.c_ulonglong()
@@ -127,8 +148,8 @@ def system_stats():
         ms = _MEMSTAT()
         ms.dwLength = ctypes.sizeof(ms)
         if _k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
-            out["ram_total_gb"] = ms.ullTotalPhys / 1e9
-            out["ram_used_gb"] = (ms.ullTotalPhys - ms.ullAvailPhys) / 1e9
+            out["ram_total_gb"] = ms.ullTotalPhys / float(1 << 30)
+            out["ram_used_gb"] = (ms.ullTotalPhys - ms.ullAvailPhys) / float(1 << 30)
     except Exception:
         pass
     return out
@@ -172,6 +193,36 @@ CHAT_RE = re.compile(r"tok_s=([\d.]+)")
 BANNER_RE = re.compile(r"model\s+(?P<model>\S+)\s*\|\s*dense=(?P<dense>\S+)\s+expert=(?P<expert>\S+)\s*\|\s*kv\s+(?P<kv>\S+)")
 DRAFT_RE = re.compile(r"drafter\s+(?P<draft>.+?)\s*\||\s+")
 
+def _ingest_perf_line(line):
+    if "[seppia:perf]" not in line or "warn" in line:
+        return
+    m = PERF_RE.search(line)
+    if not m:
+        return
+    d = m.groupdict()
+    gen = int(d["generated"]); dec = float(d["decode_s"])
+    pre = float(d["prefill_s"]); pre_tok = int(d["prefilled"])
+    S.set(perf={
+        "kv_fmt": d["kv"], "reuse": d["reuse"],
+        "reused": int(d["reused"]), "prefilled": pre_tok,
+        "generated": gen, "accept": float(d["accept"]),
+        "prefill_tok_s": (pre_tok / pre if pre > 0 else 0.0),
+        "decode_tok_s": (gen / dec if dec > 0 else 0.0),
+        "ttft_s": pre,
+        "ctx_used": int(d["reused"]) + pre_tok + gen,
+    })
+
+def _ingest_banner_line(line):
+    m = BANNER_RE.search(line)
+    if m:
+        with S.lock:
+            S.banner["dense"] = m.group("dense")
+            S.banner["expert"] = m.group("expert")
+    low = line.lower()
+    if "vision" in low and ("enabled" in low or "loaded" in low):
+        with S.lock:
+            S.banner["vision"] = "enabled"
+
 def newest(patterns):
     best = None
     for pat in patterns:
@@ -200,36 +251,114 @@ def tail_thread(err_log, out_log):
                 data = err_f.read()
                 if data:
                     for line in data.decode("utf-8", "replace").splitlines():
-                        if "[seppia:perf]" in line and "warn" not in line:
-                            m = PERF_RE.search(line)
-                            if m:
-                                d = m.groupdict()
-                                gen = int(d["generated"]); dec = float(d["decode_s"])
-                                pre = float(d["prefill_s"]); pre_tok = int(d["prefilled"])
-                                S.set(perf={
-                                    "kv_fmt": d["kv"], "reuse": d["reuse"],
-                                    "reused": int(d["reused"]), "prefilled": pre_tok,
-                                    "generated": gen, "accept": float(d["accept"]),
-                                    "prefill_tok_s": (pre_tok / pre if pre > 0 else 0.0),
-                                    "decode_tok_s": (gen / dec if dec > 0 else 0.0),
-                                    "ttft_s": pre if d["reuse"] != "checkpoint" or pre_tok else pre,
-                                    "ctx_used": int(d["reused"]) + pre_tok + gen,
-                                })
+                        _ingest_perf_line(line)
             if out_f:
                 data = out_f.read()
                 if data:
                     for line in data.decode("utf-8", "replace").splitlines():
-                        m = BANNER_RE.search(line)
-                        if m:
-                            with S.lock:
-                                S.banner["dense"] = m.group("dense")
-                                S.banner["expert"] = m.group("expert")
-                        if "vision" in line.lower() and ("enabled" in line.lower() or "loaded" in line.lower()):
-                            with S.lock:
-                                S.banner["vision"] = "enabled"
+                        _ingest_banner_line(line)
         except Exception:
             pass
         time.sleep(0.3)
+
+# ---------------------------------------------------------------- console attach (fallback perf source)
+
+class _COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+class _SMALL_RECT(ctypes.Structure):
+    _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short),
+                ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+class _CSBI(ctypes.Structure):
+    _fields_ = [("dwSize", _COORD), ("dwCursorPosition", _COORD),
+                ("wAttributes", ctypes.c_ushort), ("srWindow", _SMALL_RECT),
+                ("dwMaximumWindowSize", _COORD)]
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", ctypes.c_ulong), ("cntUsage", ctypes.c_ulong),
+                ("th32ProcessID", ctypes.c_ulong), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", ctypes.c_ulong), ("cntThreads", ctypes.c_ulong),
+                ("th32ParentProcessID", ctypes.c_ulong), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_ulong), ("szExeFile", ctypes.c_wchar * 260)]
+
+def _find_seppia_pid():
+    snap = _k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        me = _k32.GetCurrentProcessId()
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        if not _k32.Process32FirstW(snap, ctypes.byref(entry)):
+            return None
+        while True:
+            if (entry.szExeFile.lower() == "seppia.exe"
+                    and entry.th32ProcessID != me):
+                return entry.th32ProcessID
+            if not _k32.Process32NextW(snap, ctypes.byref(entry)):
+                return None
+    finally:
+        _k32.CloseHandle(snap)
+
+def console_thread():
+    """Read perf/banner lines from the engine process's console buffer.
+
+   _engines launched from a terminal print [seppia:perf] lines there; when no
+    log file is redirected this is the only source. Requires the monitor to
+    run console-less (pythonw) or in a process without its own console
+    attachment conflicts — failures simply leave perf to the log tail.
+    """
+    attached_pid = None
+    seen = set()
+    while True:
+        try:
+            pid = _find_seppia_pid()
+            if pid is None:
+                time.sleep(2)
+                continue
+            if pid != attached_pid:
+                if attached_pid is not None:
+                    _k32.FreeConsole()
+                    attached_pid = None
+                    seen.clear()
+                if _k32.AttachConsole(pid):
+                    attached_pid = pid
+                else:
+                    time.sleep(2)
+                    continue
+            h = _k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE of attached console
+            if not h or h == ctypes.c_void_p(-1).value:
+                time.sleep(1)
+                continue
+            info = _CSBI()
+            if not _k32.GetConsoleScreenBufferInfo(h, ctypes.byref(info)):
+                time.sleep(1)
+                continue
+            width = info.dwSize.X
+            bottom = info.srWindow.Bottom
+            rows = 160
+            top = max(0, bottom - rows + 1)
+            n = width * rows
+            buf = (ctypes.c_wchar * n)()
+            coord = _COORD(0, top)
+            read = ctypes.c_ulong(0)
+            if _k32.ReadConsoleOutputCharacterW(h, buf, n, coord, ctypes.byref(read)):
+                text = ctypes.wstring_at(ctypes.addressof(buf), read.value)
+                lines = text.split("\r\n")
+                # only ingest lines not seen before (by content+approx position): track last perf line
+                for line in lines:
+                    key = line.strip()
+                    if key and ("[seppia:perf]" in key or "model" in key and "dense=" in key):
+                        if key not in seen:
+                            seen.add(key)
+                            _ingest_perf_line(key)
+                            _ingest_banner_line(key)
+                if len(seen) > 512:
+                    seen = set(list(seen)[-128:])
+        except Exception:
+            pass
+        time.sleep(1.0)
 
 # ---------------------------------------------------------------- HTML
 
@@ -442,6 +571,7 @@ def main():
     threading.Thread(target=gpu_thread, daemon=True).start()
     threading.Thread(target=engine_thread, args=(args.api,), daemon=True).start()
     threading.Thread(target=tail_thread, args=(err_log, out_log), daemon=True).start()
+    threading.Thread(target=console_thread, daemon=True).start()
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"seppia-monitor: http://{args.host}:{args.port}/", flush=True)

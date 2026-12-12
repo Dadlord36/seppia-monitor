@@ -13,6 +13,7 @@ import os
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 
 import seppia_monitor as sm
 
@@ -45,6 +46,10 @@ def fmt_tok(n):
 
 class Widget:
     def __init__(self, root):
+        self.f10 = tkfont.Font(family="Segoe UI", size=10)
+        self.f9 = tkfont.Font(family="Segoe UI", size=9)
+        self.f12b = tkfont.Font(family="Segoe UI", size=12, weight="bold")
+        self.f42b = tkfont.Font(family="Segoe UI", size=42, weight="bold")
         self.root = root
         root.title("Seppia Monitor")
         root.configure(bg=BG)
@@ -88,12 +93,19 @@ class Widget:
         if fw > 0:
             self.cv.create_rectangle(x, y, x + fw, y + 5, fill=color, outline="")
 
-    def _row(self, y, name, pct, value, hot=85, crit=96, bar_x=80, bar_w=150):
-        self.cv.create_text(20, y, anchor="w", text=name, fill="#a8a8b0",
-                            font=("Segoe UI", 10))
+    def _fit(self, text, font, max_w):
+        if font.measure(text) <= max_w:
+            return text
+        while text and font.measure(text + "…") > max_w:
+            text = text[:-1]
+        return text + "…"
+
+    def _row(self, y, name, pct, value, hot=85, crit=96, bar_x=80):
+        self.cv.create_text(20, y, anchor="w", text=name, fill="#a8a8b0", font=self.f10)
+        vw = self.f10.measure(value)
+        bar_w = max(40, W - 20 - vw - 10 - bar_x)
         self._bar(bar_x, y - 3, bar_w, pct, hot, crit)
-        self.cv.create_text(W - 20, y, anchor="e", text=value, fill=TEXT,
-                            font=("Segoe UI", 10))
+        self.cv.create_text(W - 20, y, anchor="e", text=value, fill=TEXT, font=self.f10)
 
     def _kvrow(self, y, name, value):
         self.cv.create_text(20, y, anchor="w", text=name, fill="#a8a8b0",
@@ -121,33 +133,26 @@ class Widget:
                        fill=DIM, font=("Segoe UI", 10))
         spd = p.get("decode_tok_s", 0)
         speed_txt = f"{spd:.1f}" if spd else "—"
-        cv.create_text(20, 86, anchor="nw", text=speed_txt, fill=TEXT,
-                       font=("Segoe UI", 42, "bold"))
-        # width of big text to place unit after it
-        try:
-            tw = cv.bbox("all")
-        except Exception:
-            tw = None
-        # measure via font metrics on a temp id
-        tid = cv.create_text(0, 0, anchor="nw", text=speed_txt, font=("Segoe UI", 42, "bold"))
-        bbox = cv.bbox(tid)
-        cv.delete(tid)
-        if bbox:
-            cv.create_text(bbox[2] + 8, 108, anchor="w", text="tok/s", fill=DIM,
-                           font=("Segoe UI", 13))
+        cv.create_text(20, 86, anchor="nw", text=speed_txt,
+                       fill=TEXT if spd else DIM, font=self.f42b)
+        cv.create_text(20 + self.f42b.measure(speed_txt) + 8, 108, anchor="w",
+                       text="tok/s", fill=DIM, font=("Segoe UI", 13))
 
         el = s.get("run_elapsed_s")
         gen = p.get("generated")
         ttft = p.get("ttft_s")
         sub = (f"tokens {fmt_int(gen) if gen is not None else '–'} · "
                f"ttft {ttft:.2f}s · elapsed {el:.1f}s" if ttft is not None and el else
-               f"tokens {fmt_int(gen) if gen is not None else '–'} · ttft – elapsed –")
-        cv.create_text(20, 140, anchor="w", text=sub, fill=DIM, font=("Segoe UI", 10))
+               f"tokens {fmt_int(gen) if gen is not None else '–'} · ttft – · elapsed –")
+        cv.create_text(20, 140, anchor="w", text=self._fit(sub, self.f9, W - 40),
+                       fill=DIM, font=self.f9)
 
         # GPU
         gname = f"{g.get('name','–')} {round(g.get('mem_total_mb',0)/1024)}GB" if g else "–"
         cv.create_text(20, 172, anchor="w", text="GPU", fill=DIM, font=("Segoe UI", 10))
-        cv.create_text(W - 20, 172, anchor="e", text=gname, fill="#c9c9cf", font=("Segoe UI", 10))
+        cv.create_text(W - 20, 172, anchor="e",
+                       text=self._fit(gname, self.f10, W - 100),
+                       fill="#c9c9cf", font=self.f10)
         if g:
             self._row(192, "util", g["util"], f"{round(g['util'])}%")
             vp = 100 * g["mem_used_mb"] / max(g["mem_total_mb"], 1)
@@ -158,8 +163,9 @@ class Widget:
         # SYSTEM
         sysd = s.get("sys") or {}
         cv.create_text(20, 278, anchor="w", text="SYSTEM", fill=DIM, font=("Segoe UI", 10))
-        cv.create_text(W - 20, 278, anchor="e", text=sysd.get("cpu_name", "–"),
-                       fill="#c9c9cf", font=("Segoe UI", 10))
+        cv.create_text(W - 20, 278, anchor="e",
+                       text=self._fit(sysd.get("cpu_name", "–"), self.f10, W - 110),
+                       fill="#c9c9cf", font=self.f10)
         if sysd:
             self._row(298, "cpu", sysd["cpu_pct"], f"{round(sysd['cpu_pct'])}%")
             rp = 100 * sysd["ram_used_gb"] / sysd["ram_total_gb"] if sysd["ram_total_gb"] else 0
@@ -177,7 +183,8 @@ class Widget:
             or s.get("model_id") or "—"
         cv.create_rectangle(20, 382, W - 20, 408, outline="#3a3a40", fill="")
         cv.create_text(28, 395, anchor="w", text="engine", fill=DIM, font=("Segoe UI", 10))
-        cv.create_text(W - 28, 395, anchor="e", text=eng, fill=TEXT, font=("Segoe UI", 10))
+        cv.create_text(W - 28, 395, anchor="e", text=self._fit(eng, self.f10, W - 130),
+                       fill=TEXT, font=self.f10)
         # foot rows
         self._kvrow(424, "kv fmt", p.get("kv_fmt") or "–")
         self._kvrow(442, "prefill", f"{round(p['prefill_tok_s'])} tok/s" if p.get("prefill_tok_s") else "–")
@@ -217,6 +224,7 @@ def main():
     threading.Thread(target=sm.gpu_thread, daemon=True).start()
     threading.Thread(target=sm.engine_thread, args=(args.api,), daemon=True).start()
     threading.Thread(target=sm.tail_thread, args=(err_log, out_log), daemon=True).start()
+    threading.Thread(target=sm.console_thread, daemon=True).start()
 
     root = tk.Tk()
     Widget(root)
